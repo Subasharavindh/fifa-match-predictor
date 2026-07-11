@@ -38,6 +38,20 @@ python train_predict.py   # prompts for team names interactively
 Team names must match the `home_team`/`away_team` spelling used in
 `data/results.csv`.
 
+## Web app
+
+A FastAPI backend ([`api.py`](api.py)) serves predictions and a simple static
+frontend ([`static/index.html`](static/index.html)) with team dropdowns.
+
+```bash
+uvicorn api:app --reload
+```
+
+Then open http://localhost:8000, pick two teams, and click **Predict**.
+
+- `GET /api/teams` — list of all known team names
+- `POST /api/predict` — `{"home_team": "...", "away_team": "...", "neutral": false}` → win/draw/loss probabilities
+
 ### Example output
 
 ```

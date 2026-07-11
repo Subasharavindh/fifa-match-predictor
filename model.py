@@ -1,0 +1,138 @@
+"""Shared data loading, feature engineering, and model training logic."""
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, classification_report
+
+FORM_WINDOW = 10
+FEATURES = [
+    "home_form_goal_diff", "home_form_win_rate",
+    "away_form_goal_diff", "away_form_win_rate",
+    "h2h_home_win_rate", "neutral",
+]
+
+
+def load_data(path="data/results.csv"):
+    df = pd.read_csv(path, parse_dates=["date"])
+    df = df.sort_values("date").reset_index(drop=True)
+    df["neutral"] = df["neutral"].astype(bool)
+    return df
+
+
+def build_team_history(df):
+    """One row per team per match, used to compute rolling form."""
+    home = df[["date", "home_team", "away_team", "home_score", "away_score"]].rename(
+        columns={"home_team": "team", "away_team": "opponent", "home_score": "gf", "away_score": "ga"}
+    )
+    away = df[["date", "away_team", "home_team", "away_score", "home_score"]].rename(
+        columns={"away_team": "team", "home_team": "opponent", "away_score": "gf", "home_score": "ga"}
+    )
+    long = pd.concat([home, away]).sort_values(["team", "date"]).reset_index(drop=True)
+    long["goal_diff"] = long["gf"] - long["ga"]
+    long["win"] = (long["gf"] > long["ga"]).astype(int)
+
+    # rolling form BEFORE each match (shift excludes the current game)
+    grp = long.groupby("team")
+    long["form_goal_diff"] = grp["goal_diff"].transform(lambda s: s.shift().rolling(FORM_WINDOW, min_periods=1).mean())
+    long["form_win_rate"] = grp["win"].transform(lambda s: s.shift().rolling(FORM_WINDOW, min_periods=1).mean())
+    long[["form_goal_diff", "form_win_rate"]] = long[["form_goal_diff", "form_win_rate"]].fillna(0)
+    return long
+
+
+def add_features(df, long):
+    form_lookup = long[["date", "team", "form_goal_diff", "form_win_rate"]]
+
+    df = df.merge(form_lookup.rename(columns=lambda c: f"home_{c}" if c != "date" else c),
+                  on=["date", "home_team"], how="left")
+    df = df.merge(form_lookup.rename(columns=lambda c: f"away_{c}" if c != "date" else c),
+                  on=["date", "away_team"], how="left")
+
+    # head-to-head: home team's historical win rate vs this exact opponent, prior matches only
+    df["h2h_home_win_rate"] = np.nan
+    h2h_counts = {}
+    for i, row in df.iterrows():
+        key = (row["home_team"], row["away_team"])
+        rev_key = (row["away_team"], row["home_team"])
+        wins, total = h2h_counts.get(key, (0, 0))
+        rev_wins, rev_total = h2h_counts.get(rev_key, (0, 0))
+        combined_total = total + rev_total
+        combined_wins = wins + (rev_total - rev_wins)  # home wins here + home's wins when it was away previously
+        df.at[i, "h2h_home_win_rate"] = combined_wins / combined_total if combined_total > 0 else 0.5
+
+        if row["home_score"] > row["away_score"]:
+            h2h_counts[key] = (wins + 1, total + 1)
+        else:
+            h2h_counts[key] = (wins, total + 1)
+
+    df["result"] = np.select(
+        [df["home_score"] > df["away_score"], df["home_score"] == df["away_score"]],
+        ["home_win", "draw"],
+        default="away_win",
+    )
+    return df
+
+
+def train_model(df, features=FEATURES, verbose=True):
+    data = df.dropna(subset=features).copy()
+    data["neutral"] = data["neutral"].astype(int)
+
+    X, y = data[features], data["result"]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    clf = RandomForestClassifier(n_estimators=300, max_depth=8, random_state=42, class_weight="balanced")
+    clf.fit(X_train, y_train)
+
+    if verbose:
+        pred = clf.predict(X_test)
+        print(f"Test accuracy: {accuracy_score(y_test, pred):.3f}\n")
+        print(classification_report(y_test, pred))
+    return clf
+
+
+def latest_form(long, team):
+    rows = long[long["team"] == team]
+    if rows.empty:
+        return None
+    row = rows.iloc[-1]
+    return row["form_goal_diff"], row["form_win_rate"]
+
+
+class Predictor:
+    """Loads data, trains the model once, and serves predictions for any team pair."""
+
+    def __init__(self, data_path="data/results.csv", verbose=True):
+        df = load_data(data_path)
+        self.long = build_team_history(df)
+        self.df = add_features(df, self.long)
+        self.clf = train_model(self.df, verbose=verbose)
+        self.teams = sorted(set(self.long["team"]))
+
+    def known(self, team):
+        return team in self.teams
+
+    def predict(self, home_team, away_team, neutral=False):
+        for team in (home_team, away_team):
+            if not self.known(team):
+                raise ValueError(f"Unknown team '{team}'")
+
+        home_gd, home_wr = latest_form(self.long, home_team)
+        away_gd, away_wr = latest_form(self.long, away_team)
+
+        h2h = self.df[((self.df["home_team"] == home_team) & (self.df["away_team"] == away_team)) |
+                      ((self.df["home_team"] == away_team) & (self.df["away_team"] == home_team))]
+        h2h_home_wins = ((h2h["home_team"] == home_team) & (h2h["home_score"] > h2h["away_score"])).sum() + \
+                        ((h2h["away_team"] == home_team) & (h2h["away_score"] > h2h["home_score"])).sum()
+        h2h_rate = h2h_home_wins / len(h2h) if len(h2h) else 0.5
+
+        match = pd.DataFrame([{
+            "home_form_goal_diff": home_gd,
+            "home_form_win_rate": home_wr,
+            "away_form_goal_diff": away_gd,
+            "away_form_win_rate": away_wr,
+            "h2h_home_win_rate": h2h_rate,
+            "neutral": int(neutral),
+        }])
+
+        proba = self.clf.predict_proba(match)[0]
+        return {label: float(p) for label, p in zip(self.clf.classes_, proba)}
