@@ -1,6 +1,6 @@
 # FIFA Match Predictor
 
-Predicts the outcome (home win / draw / away win) of a match between any two
+Machine Learning Model that predicts the outcome (home win / draw / away win) of a match between any two
 national football teams, trained on historical international results
 (1872–present).
 
